@@ -1,0 +1,968 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Spec2Test AI — Test Case Generator Dashboard</title>
+    <link rel="stylesheet" href="/styles/app.css" />
+  </head>
+  <body>
+    <div id="root"></div>
+
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script>
+      (function () {
+        if (!window.React || !window.ReactDOM) {
+          document.getElementById("root").innerHTML =
+            '<div style="max-width:680px;margin:3rem auto;padding:1.5rem;background:#fff;border:1px solid #e2e8f0;border-radius:12px;font-family:system-ui,sans-serif">' +
+            '<h2>React Runtime Unavailable Offline</h2>' +
+            '<p>To run without internet access, install Node.js and run <code>npm install &amp;&amp; npm run build</code> inside <code>frontend/</code>, then reload this page.</p>' +
+            "</div>";
+          return;
+        }
+
+        const h = React.createElement;
+        const { useState, useEffect, useMemo, useRef } = React;
+
+        const SAMPLE_PRESETS = [
+          {
+            label: "User Login & 2FA",
+            project_name: "Customer Portal Authentication",
+            module_type: "auth",
+            requirement:
+              "Users must be able to register and log in with a valid email address and a password between 8 and 20 characters containing uppercase, lowercase, and numbers. After 5 failed login attempts, the account must be temporarily locked for 15 minutes. Users can enable 2FA OTP verification and reset forgotten passwords via email link.",
+          },
+          {
+            label: "E-Commerce Checkout",
+            project_name: "Online Store Checkout Flow",
+            module_type: "payment",
+            requirement:
+              "Customers can add 1 to 50 items per product to their shopping cart, apply a promo coupon code, and pay via credit card. Minimum order amount is $1 and maximum single transaction is $10000. Expired cards, declined payments, and negative quantities must be rejected cleanly without creating an order.",
+          },
+          {
+            label: "Document Upload Portal",
+            project_name: "KYC Document Uploader",
+            module_type: "file_upload",
+            requirement:
+              "Verified applicants can upload up to 5 identity documents in PDF, PNG, or JPG format. Each file must be between 1 KB and 5 MB in size. Executable files, 0-byte empty files, and unsupported extensions must be rejected with descriptive error messages.",
+          },
+          {
+            label: "REST API & Search",
+            project_name: "Inventory Search REST API",
+            module_type: "api",
+            requirement:
+              "Provide a REST API endpoint to search, filter, and paginate inventory items using keyword query, category filter, and limit between 1 and 100 items per page. Requests require a valid Bearer token and return structured JSON 400 or 401 errors for invalid payloads or expired tokens.",
+          },
+        ];
+
+        const CATEGORIES = ["Positive", "Negative", "Boundary"];
+
+        async function apiRequest(path, options) {
+          const res = await fetch(path, {
+            headers: { "Content-Type": "application/json" },
+            ...(options || {}),
+          });
+          let data = null;
+          if ((res.headers.get("content-type") || "").includes("application/json")) {
+            data = await res.json();
+          }
+          if (!res.ok) {
+            throw new Error(data?.error?.message || "Request failed (" + res.status + ")");
+          }
+          return data;
+        }
+
+        async function downloadExport(runId, format, filters) {
+          const params = new URLSearchParams({ format });
+          if (filters.category && filters.category !== "All") params.set("category", filters.category);
+          if (filters.priority && filters.priority !== "All") params.set("priority", filters.priority);
+          if (filters.search && filters.search.trim()) params.set("search", filters.search.trim());
+          const res = await fetch("/api/runs/" + runId + "/export?" + params.toString());
+          if (!res.ok) {
+            let msg = "Export failed (" + res.status + ")";
+            try {
+              const errData = await res.json();
+              if (errData?.error?.message) msg = errData.error.message;
+            } catch {}
+            throw new Error(msg);
+          }
+          const blob = await res.blob();
+          const disp = res.headers.get("content-disposition") || "";
+          const match = disp.match(/filename\*?=(?:UTF-8'')?\"?([^\";]+)\"?/i);
+          const filename = match ? match[1] : "test_cases." + format;
+          const url = window.URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = filename;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          window.URL.revokeObjectURL(url);
+        }
+
+        function formatTimestamp(iso) {
+          if (!iso) return "";
+          try {
+            return new Date(iso).toLocaleString(undefined, {
+              month: "short",
+              day: "numeric",
+              hour: "2-digit",
+              minute: "2-digit",
+            });
+          } catch {
+            return iso;
+          }
+        }
+
+        function App() {
+          const [backendStatus, setBackendStatus] = useState(null);
+          const [runs, setRuns] = useState([]);
+          const [loadingRuns, setLoadingRuns] = useState(true);
+          const [activeSuite, setActiveSuite] = useState(null);
+          const [isGenerating, setIsGenerating] = useState(false);
+          const [isExporting, setIsExporting] = useState(false);
+          const [banner, setBanner] = useState(null);
+          const [showHistory, setShowHistory] = useState(true);
+
+          const [projectName, setProjectName] = useState("");
+          const [moduleType, setModuleType] = useState("auto");
+          const [requirement, setRequirement] = useState("");
+          const [includeTypes, setIncludeTypes] = useState(CATEGORIES);
+          const [maxPerCategory, setMaxPerCategory] = useState(5);
+          const [fieldError, setFieldError] = useState("");
+
+          const [categoryFilter, setCategoryFilter] = useState("All");
+          const [priorityFilter, setPriorityFilter] = useState("All");
+          const [searchQuery, setSearchQuery] = useState("");
+          const [editingCase, setEditingCase] = useState(null);
+          const [editForm, setEditForm] = useState(null);
+          const formRef = useRef(null);
+
+          useEffect(() => {
+            (async () => {
+              try {
+                const [health, runsData] = await Promise.all([
+                  apiRequest("/api/health"),
+                  apiRequest("/api/runs"),
+                ]);
+                setBackendStatus(health);
+                const list = runsData.runs || [];
+                setRuns(list);
+                if (list.length > 0) {
+                  setActiveSuite(await apiRequest("/api/runs/" + list[0].id));
+                }
+              } catch (err) {
+                setBanner({ type: "error", title: "Connection Error", message: err.message });
+              } finally {
+                setLoadingRuns(false);
+              }
+            })();
+          }, []);
+
+          const handleGenerate = async (e) => {
+            e.preventDefault();
+            const trimmed = requirement.trim();
+            if (trimmed.length < 10) {
+              setFieldError("Please enter at least 10 characters describing your project requirement.");
+              return;
+            }
+            if (includeTypes.length === 0) {
+              setFieldError("Select at least one test category (Positive, Negative, or Boundary).");
+              return;
+            }
+            setFieldError("");
+            setIsGenerating(true);
+            setBanner(null);
+            try {
+              const created = await apiRequest("/api/generate", {
+                method: "POST",
+                body: JSON.stringify({
+                  project_name: projectName.trim(),
+                  requirement: trimmed,
+                  module_type: moduleType,
+                  include_types: includeTypes,
+                  max_per_category: Number(maxPerCategory),
+                }),
+              });
+              setActiveSuite(created);
+              setCategoryFilter("All");
+              setPriorityFilter("All");
+              setSearchQuery("");
+              setRuns((await apiRequest("/api/runs")).runs || []);
+              setBanner({
+                type: "success",
+                message: "Generated " + created.test_cases.length + ' test cases for "' + created.run.project_name + '".',
+              });
+            } catch (err) {
+              setBanner({ type: "error", title: "Generation Error", message: err.message });
+            } finally {
+              setIsGenerating(false);
+            }
+          };
+
+          const handleSelectRun = async (runId) => {
+            try {
+              setActiveSuite(await apiRequest("/api/runs/" + runId));
+              setCategoryFilter("All");
+              setPriorityFilter("All");
+              setSearchQuery("");
+            } catch (err) {
+              setBanner({ type: "error", title: "Load Error", message: err.message });
+            }
+          };
+
+          const handleDeleteRun = async (runId, name) => {
+            try {
+              await apiRequest("/api/runs/" + runId, { method: "DELETE" });
+              const remaining = runs.filter((r) => r.id !== runId);
+              setRuns(remaining);
+              if (activeSuite?.run?.id === runId) {
+                setActiveSuite(remaining.length > 0 ? await apiRequest("/api/runs/" + remaining[0].id) : null);
+              }
+              setBanner({ type: "success", message: 'Deleted suite "' + name + '".' });
+            } catch (err) {
+              setBanner({ type: "error", title: "Delete Failed", message: err.message });
+            }
+          };
+
+          const handleUpdateCase = async (caseId, updates) => {
+            try {
+              const res = await apiRequest("/api/test-cases/" + caseId, {
+                method: "PATCH",
+                body: JSON.stringify(updates),
+              });
+              setActiveSuite((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      test_cases: prev.test_cases.map((tc) => (tc.id === caseId ? res.test_case : tc)),
+                      summary: res.summary,
+                    }
+                  : prev
+              );
+              setRuns((await apiRequest("/api/runs")).runs || []);
+            } catch (err) {
+              setBanner({ type: "error", title: "Update Failed", message: err.message });
+            }
+          };
+
+          const handleDeleteCase = async (caseId) => {
+            try {
+              const res = await apiRequest("/api/test-cases/" + caseId, { method: "DELETE" });
+              setActiveSuite((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      test_cases: prev.test_cases.filter((tc) => tc.id !== caseId),
+                      summary: res.summary,
+                    }
+                  : prev
+              );
+              setRuns((await apiRequest("/api/runs")).runs || []);
+            } catch (err) {
+              setBanner({ type: "error", title: "Delete Failed", message: err.message });
+            }
+          };
+
+          const filteredCases = useMemo(() => {
+            const list = activeSuite?.test_cases || [];
+            const q = searchQuery.trim().toLowerCase();
+            return list.filter((tc) => {
+              if (categoryFilter !== "All" && tc.category !== categoryFilter) return false;
+              if (priorityFilter !== "All" && tc.priority !== priorityFilter) return false;
+              if (q) {
+                const hay = (tc.test_case_id + " " + tc.scenario + " " + tc.steps_text + " " + tc.expected_result).toLowerCase();
+                if (!hay.includes(q)) return false;
+              }
+              return true;
+            });
+          }, [activeSuite, categoryFilter, priorityFilter, searchQuery]);
+
+          const handleExport = async (fmt) => {
+            if (!activeSuite?.run?.id) return;
+            setIsExporting(true);
+            setBanner(null);
+            try {
+              await downloadExport(activeSuite.run.id, fmt, {
+                category: categoryFilter,
+                priority: priorityFilter,
+                search: searchQuery,
+              });
+              setBanner({
+                type: "success",
+                message: "Downloaded " + filteredCases.length + " test cases in " + fmt.toUpperCase() + " format.",
+              });
+            } catch (err) {
+              setBanner({ type: "error", title: "Export Failed", message: err.message });
+            } finally {
+              setIsExporting(false);
+            }
+          };
+
+          const isOnline = backendStatus?.status === "ok";
+          const summary = activeSuite?.summary;
+
+          return h(
+            "div",
+            null,
+            h(
+              "header",
+              { className: "app-header" },
+              h(
+                "div",
+                { className: "header-inner" },
+                h(
+                  "div",
+                  { className: "brand" },
+                  h("div", { className: "brand-icon" }, "QA"),
+                  h(
+                    "div",
+                    null,
+                    h("h1", { className: "brand-title" }, "Spec2Test AI"),
+                    h("p", { className: "brand-subtitle" }, "Automated Positive, Negative & Boundary Test Case Studio")
+                  )
+                ),
+                h(
+                  "div",
+                  { className: "header-actions" },
+                  h(
+                    "span",
+                    { className: "status-pill" },
+                    h("span", { className: "status-dot " + (isOnline ? "" : "offline") }),
+                    isOnline ? "Flask + SQLite Connected" : "Backend Offline"
+                  ),
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "btn btn-secondary mobile-only",
+                      onClick: () => setShowHistory((v) => !v),
+                    },
+                    "History"
+                  ),
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "btn btn-primary",
+                      onClick: () => formRef.current?.scrollIntoView({ behavior: "smooth" }),
+                    },
+                    "+ New Requirement"
+                  )
+                )
+              )
+            ),
+            h(
+              "main",
+              { className: "app-shell" },
+              showHistory &&
+                h(
+                  "aside",
+                  { className: "card sidebar" },
+                  h(
+                    "div",
+                    { className: "card-header" },
+                    h(
+                      "div",
+                      null,
+                      h("h2", { className: "card-title" }, "Saved Suites"),
+                      h("p", { className: "card-subtitle" }, "Stored locally in SQLite")
+                    ),
+                    h("span", { className: "mini-pill", style: { background: "#eef2ff", color: "#3730a3" } }, runs.length)
+                  ),
+                  h(
+                    "div",
+                    { className: "history-list" },
+                    loadingRuns && runs.length === 0
+                      ? h("div", { className: "empty-state", style: { padding: "1.5rem 0.75rem" } }, "Loading saved suites...")
+                      : runs.length === 0
+                      ? h("div", { className: "empty-state", style: { padding: "1.5rem 0.75rem" } }, "No generated suites yet.")
+                      : runs.map((run) =>
+                          h(
+                            "div",
+                            {
+                              key: run.id,
+                              className: "history-item " + (run.id === activeSuite?.run?.id ? "active" : ""),
+                              onClick: () => handleSelectRun(run.id),
+                            },
+                            h(
+                              "div",
+                              { className: "history-top" },
+                              h("span", { className: "history-name" }, run.project_name),
+                              h(
+                                "button",
+                                {
+                                  type: "button",
+                                  className: "btn btn-danger-ghost",
+                                  onClick: (e) => {
+                                    e.stopPropagation();
+                                    handleDeleteRun(run.id, run.project_name);
+                                  },
+                                },
+                                "✕"
+                              )
+                            ),
+                            h(
+                              "div",
+                              { className: "history-badges" },
+                              h("span", { className: "mini-pill badge-positive" }, "+" + run.positive_count),
+                              h("span", { className: "mini-pill badge-negative" }, "-" + run.negative_count),
+                              h("span", { className: "mini-pill badge-boundary" }, "B:" + run.boundary_count)
+                            ),
+                            h(
+                              "div",
+                              { className: "history-meta" },
+                              h("span", null, run.total_cases + " cases"),
+                              h("span", null, formatTimestamp(run.created_at))
+                            )
+                          )
+                        )
+                  )
+                ),
+              h(
+                "div",
+                { className: "main-column" },
+                banner &&
+                  h(
+                    "div",
+                    { className: "alert-banner " + (banner.type === "success" ? "success" : "") },
+                    h(
+                      "div",
+                      null,
+                      h("div", { className: "alert-title" }, banner.type === "success" ? "Success" : banner.title || "Error"),
+                      h("div", null, banner.message)
+                    ),
+                    h("button", { type: "button", className: "btn btn-ghost", onClick: () => setBanner(null) }, "✕")
+                  ),
+                h(
+                  "section",
+                  { className: "card", ref: formRef },
+                  h(
+                    "div",
+                    { className: "card-header" },
+                    h(
+                      "div",
+                      null,
+                      h("h2", { className: "card-title" }, "Requirement Specification"),
+                      h("p", { className: "card-subtitle" }, "Describe your feature, acceptance criteria, constraints, and edge rules")
+                    )
+                  ),
+                  h(
+                    "form",
+                    { className: "card-body", onSubmit: handleGenerate, noValidate: true },
+                    h(
+                      "div",
+                      { className: "preset-row" },
+                      h("span", { className: "preset-label" }, "Quick samples:"),
+                      SAMPLE_PRESETS.map((p) =>
+                        h(
+                          "button",
+                          {
+                            key: p.label,
+                            type: "button",
+                            className: "preset-chip",
+                            onClick: () => {
+                              setProjectName(p.project_name);
+                              setModuleType(p.module_type);
+                              setRequirement(p.requirement);
+                              setFieldError("");
+                            },
+                          },
+                          p.label
+                        )
+                      )
+                    ),
+                    h(
+                      "div",
+                      { className: "form-grid" },
+                      h(
+                        "div",
+                        { className: "form-group" },
+                        h(
+                          "label",
+                          { className: "form-label", htmlFor: "project-name" },
+                          "Project / Feature Name",
+                          h("span", { className: "form-hint" }, "Optional")
+                        ),
+                        h("input", {
+                          id: "project-name",
+                          className: "input",
+                          placeholder: "e.g., User Authentication & Billing",
+                          maxLength: 120,
+                          value: projectName,
+                          onChange: (e) => setProjectName(e.target.value),
+                        })
+                      ),
+                      h(
+                        "div",
+                        { className: "form-group" },
+                        h("label", { className: "form-label", htmlFor: "module-type" }, "Domain Focus"),
+                        h(
+                          "select",
+                          {
+                            id: "module-type",
+                            className: "select",
+                            value: moduleType,
+                            onChange: (e) => setModuleType(e.target.value),
+                          },
+                          h("option", { value: "auto" }, "Auto-Detect from Requirement"),
+                          h("option", { value: "auth" }, "Authentication & Access Control"),
+                          h("option", { value: "form" }, "Forms & Input Validation"),
+                          h("option", { value: "payment" }, "Payments & Billing"),
+                          h("option", { value: "ecommerce" }, "E-Commerce & Cart"),
+                          h("option", { value: "file_upload" }, "File Upload & Media"),
+                          h("option", { value: "api" }, "REST API & Webhooks"),
+                          h("option", { value: "search" }, "Search, Filter & Reports"),
+                          h("option", { value: "crud" }, "CRUD & Data Management"),
+                          h("option", { value: "workflow" }, "Roles, Approvals & Workflows")
+                        )
+                      )
+                    ),
+                    h(
+                      "div",
+                      { className: "form-group" },
+                      h(
+                        "label",
+                        { className: "form-label", htmlFor: "requirement-box" },
+                        "Project Requirement / User Story *",
+                        h("span", { className: "form-hint" }, requirement.length + " / 10,000 chars")
+                      ),
+                      h("textarea", {
+                        id: "requirement-box",
+                        className: "textarea",
+                        placeholder: "Describe what the system should do, validation rules, min/max limits, user roles, and error behaviors...",
+                        maxLength: 10000,
+                        value: requirement,
+                        onChange: (e) => {
+                          setRequirement(e.target.value);
+                          if (fieldError) setFieldError("");
+                        },
+                      }),
+                      fieldError && h("span", { className: "inline-error" }, fieldError)
+                    ),
+                    h(
+                      "div",
+                      { className: "options-bar" },
+                      h(
+                        "div",
+                        { className: "checkbox-group" },
+                        CATEGORIES.map((cat) => {
+                          const checked = includeTypes.includes(cat);
+                          return h(
+                            "label",
+                            { key: cat, className: "check-pill " + (checked ? "checked" : "") },
+                            h("input", {
+                              type: "checkbox",
+                              checked,
+                              onChange: () =>
+                                setIncludeTypes((prev) =>
+                                  prev.includes(cat) ? prev.filter((x) => x !== cat) : [...prev, cat]
+                                ),
+                            }),
+                            cat
+                          );
+                        })
+                      ),
+                      h(
+                        "div",
+                        { className: "form-actions" },
+                        h("span", { className: "form-hint" }, "Cases / category:"),
+                        h(
+                          "select",
+                          {
+                            className: "select",
+                            style: { width: "auto" },
+                            value: maxPerCategory,
+                            onChange: (e) => setMaxPerCategory(Number(e.target.value)),
+                          },
+                          h("option", { value: 3 }, "Up to 3"),
+                          h("option", { value: 5 }, "Up to 5"),
+                          h("option", { value: 8 }, "Up to 8"),
+                          h("option", { value: 10 }, "Up to 10")
+                        ),
+                        h(
+                          "button",
+                          {
+                            type: "button",
+                            className: "btn btn-secondary",
+                            onClick: () => {
+                              setProjectName("");
+                              setRequirement("");
+                              setModuleType("auto");
+                              setFieldError("");
+                            },
+                          },
+                          "Clear"
+                        ),
+                        h(
+                          "button",
+                          { type: "submit", className: "btn btn-primary", disabled: isGenerating },
+                          isGenerating && h("span", { className: "spinner" }),
+                          isGenerating ? "Generating..." : "Generate Test Cases"
+                        )
+                      )
+                    )
+                  )
+                ),
+                activeSuite &&
+                  summary &&
+                  h(
+                    React.Fragment,
+                    null,
+                    h(
+                      "section",
+                      { className: "stats-grid" },
+                      h(
+                        "div",
+                        { className: "stat-card total" },
+                        h("span", { className: "stat-label" }, "Total Test Cases"),
+                        h("span", { className: "stat-value" }, summary.total),
+                        h("span", { className: "stat-sub" }, "High: " + summary.by_priority.High + " • Med: " + summary.by_priority.Medium + " • Low: " + summary.by_priority.Low)
+                      ),
+                      h(
+                        "div",
+                        { className: "stat-card positive" },
+                        h("span", { className: "stat-label" }, "Positive Cases"),
+                        h("span", { className: "stat-value" }, summary.by_category.Positive),
+                        h("span", { className: "stat-sub" }, "Happy path & valid workflows")
+                      ),
+                      h(
+                        "div",
+                        { className: "stat-card negative" },
+                        h("span", { className: "stat-label" }, "Negative Cases"),
+                        h("span", { className: "stat-value" }, summary.by_category.Negative),
+                        h("span", { className: "stat-sub" }, "Error handling & invalid input")
+                      ),
+                      h(
+                        "div",
+                        { className: "stat-card boundary" },
+                        h("span", { className: "stat-label" }, "Boundary Cases"),
+                        h("span", { className: "stat-value" }, summary.by_category.Boundary),
+                        h("span", { className: "stat-sub" }, "Engine: " + activeSuite.run.engine_used)
+                      )
+                    ),
+                    h(
+                      "section",
+                      { className: "card" },
+                      h(
+                        "div",
+                        { className: "card-header" },
+                        h(
+                          "div",
+                          null,
+                          h("h2", { className: "card-title" }, activeSuite.run.project_name),
+                          h("p", { className: "card-subtitle" }, "Suite #" + activeSuite.run.id + " • " + summary.total + " total test cases")
+                        )
+                      ),
+                      h(
+                        "div",
+                        { className: "filter-bar" },
+                        h(
+                          "div",
+                          { className: "tabs" },
+                          [
+                            ["All", "All (" + summary.total + ")"],
+                            ["Positive", "Positive (" + summary.by_category.Positive + ")"],
+                            ["Negative", "Negative (" + summary.by_category.Negative + ")"],
+                            ["Boundary", "Boundary (" + summary.by_category.Boundary + ")"],
+                          ].map(([key, label]) =>
+                            h(
+                              "button",
+                              {
+                                key,
+                                type: "button",
+                                className: "tab-btn " + (categoryFilter === key ? "active" : ""),
+                                onClick: () => setCategoryFilter(key),
+                              },
+                              label
+                            )
+                          )
+                        ),
+                        h(
+                          "div",
+                          { className: "filter-controls" },
+                          h("input", {
+                            type: "search",
+                            className: "input search-input",
+                            placeholder: "Search ID, scenario, steps...",
+                            value: searchQuery,
+                            onChange: (e) => setSearchQuery(e.target.value),
+                          }),
+                          h(
+                            "select",
+                            {
+                              className: "select",
+                              style: { width: "auto" },
+                              value: priorityFilter,
+                              onChange: (e) => setPriorityFilter(e.target.value),
+                            },
+                            h("option", { value: "All" }, "All Priorities"),
+                            h("option", { value: "High" }, "High Priority"),
+                            h("option", { value: "Medium" }, "Medium Priority"),
+                            h("option", { value: "Low" }, "Low Priority")
+                          ),
+                          h(
+                            "button",
+                            {
+                              type: "button",
+                              className: "btn btn-export-csv",
+                              disabled: filteredCases.length === 0 || isExporting,
+                              onClick: () => handleExport("csv"),
+                            },
+                            "⬇ CSV (" + filteredCases.length + ")"
+                          ),
+                          h(
+                            "button",
+                            {
+                              type: "button",
+                              className: "btn btn-export-xlsx",
+                              disabled: filteredCases.length === 0 || isExporting,
+                              onClick: () => handleExport("xlsx"),
+                            },
+                            "⬇ Excel (.xlsx)"
+                          )
+                        )
+                      ),
+                      filteredCases.length === 0
+                        ? h(
+                            "div",
+                            { className: "empty-state" },
+                            h("h3", null, "No matching test cases"),
+                            h("p", null, "Try clearing your search query or filters.")
+                          )
+                        : h(
+                            "div",
+                            { className: "table-wrap" },
+                            h(
+                              "table",
+                              { className: "tc-table" },
+                              h(
+                                "thead",
+                                null,
+                                h(
+                                  "tr",
+                                  null,
+                                  h("th", null, "Test Case ID"),
+                                  h("th", null, "Type"),
+                                  h("th", null, "Test Scenario"),
+                                  h("th", null, "Test Steps"),
+                                  h("th", null, "Expected Result"),
+                                  h("th", null, "Priority"),
+                                  h("th", null, "Status"),
+                                  h("th", null, "Actions")
+                                )
+                              ),
+                              h(
+                                "tbody",
+                                null,
+                                filteredCases.map((tc) =>
+                                  h(
+                                    "tr",
+                                    { key: tc.id },
+                                    h("td", null, h("span", { className: "tc-id" }, tc.test_case_id)),
+                                    h(
+                                      "td",
+                                      null,
+                                      h("span", { className: "badge badge-" + tc.category.toLowerCase() }, tc.category)
+                                    ),
+                                    h("td", { style: { minWidth: 200, fontWeight: 500 } }, tc.scenario),
+                                    h(
+                                      "td",
+                                      { style: { minWidth: 240 } },
+                                      h("ol", { className: "steps-list" }, (tc.steps || []).map((s, idx) => h("li", { key: idx }, s)))
+                                    ),
+                                    h("td", { style: { minWidth: 210, color: "var(--text-secondary)" } }, tc.expected_result),
+                                    h(
+                                      "td",
+                                      null,
+                                      h(
+                                        "select",
+                                        {
+                                          className: "inline-select badge-" + tc.priority.toLowerCase(),
+                                          value: tc.priority,
+                                          onChange: (e) => handleUpdateCase(tc.id, { priority: e.target.value }),
+                                        },
+                                        h("option", { value: "High" }, "High"),
+                                        h("option", { value: "Medium" }, "Medium"),
+                                        h("option", { value: "Low" }, "Low")
+                                      )
+                                    ),
+                                    h(
+                                      "td",
+                                      null,
+                                      h(
+                                        "select",
+                                        {
+                                          className: "inline-select",
+                                          value: tc.status || "Draft",
+                                          onChange: (e) => handleUpdateCase(tc.id, { status: e.target.value }),
+                                        },
+                                        h("option", { value: "Draft" }, "Draft"),
+                                        h("option", { value: "Reviewed" }, "Reviewed"),
+                                        h("option", { value: "Approved" }, "Approved")
+                                      )
+                                    ),
+                                    h(
+                                      "td",
+                                      null,
+                                      h(
+                                        "div",
+                                        { className: "row-actions" },
+                                        h(
+                                          "button",
+                                          {
+                                            type: "button",
+                                            className: "btn btn-ghost",
+                                            onClick: () => {
+                                              setEditingCase(tc);
+                                              setEditForm({
+                                                scenario: tc.scenario,
+                                                stepsText: (tc.steps || []).join("\n"),
+                                                expected_result: tc.expected_result,
+                                                priority: tc.priority,
+                                                category: tc.category,
+                                                status: tc.status || "Draft",
+                                              });
+                                            },
+                                          },
+                                          "Edit"
+                                        ),
+                                        h(
+                                          "button",
+                                          {
+                                            type: "button",
+                                            className: "btn btn-danger-ghost",
+                                            onClick: () => handleDeleteCase(tc.id),
+                                          },
+                                          "Delete"
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                    )
+                  )
+              )
+            ),
+            editingCase &&
+              editForm &&
+              h(
+                "div",
+                { className: "modal-backdrop" },
+                h(
+                  "div",
+                  { className: "modal-card" },
+                  h(
+                    "div",
+                    { className: "card-header" },
+                    h("h3", { className: "card-title" }, "Edit " + editingCase.test_case_id),
+                    h("button", { type: "button", className: "btn btn-ghost", onClick: () => setEditingCase(null) }, "✕")
+                  ),
+                  h(
+                    "form",
+                    {
+                      className: "card-body",
+                      onSubmit: async (e) => {
+                        e.preventDefault();
+                        await handleUpdateCase(editingCase.id, {
+                          scenario: editForm.scenario,
+                          steps: editForm.stepsText,
+                          expected_result: editForm.expected_result,
+                          priority: editForm.priority,
+                          category: editForm.category,
+                          status: editForm.status,
+                        });
+                        setEditingCase(null);
+                      },
+                    },
+                    h(
+                      "div",
+                      { className: "form-grid" },
+                      h(
+                        "div",
+                        { className: "form-group" },
+                        h("label", { className: "form-label" }, "Category"),
+                        h(
+                          "select",
+                          {
+                            className: "select",
+                            value: editForm.category,
+                            onChange: (e) => setEditForm({ ...editForm, category: e.target.value }),
+                          },
+                          h("option", { value: "Positive" }, "Positive"),
+                          h("option", { value: "Negative" }, "Negative"),
+                          h("option", { value: "Boundary" }, "Boundary")
+                        )
+                      ),
+                      h(
+                        "div",
+                        { className: "form-group" },
+                        h("label", { className: "form-label" }, "Priority"),
+                        h(
+                          "select",
+                          {
+                            className: "select",
+                            value: editForm.priority,
+                            onChange: (e) => setEditForm({ ...editForm, priority: e.target.value }),
+                          },
+                          h("option", { value: "High" }, "High"),
+                          h("option", { value: "Medium" }, "Medium"),
+                          h("option", { value: "Low" }, "Low")
+                        )
+                      )
+                    ),
+                    h(
+                      "div",
+                      { className: "form-group", style: { marginBottom: "0.9rem" } },
+                      h("label", { className: "form-label" }, "Test Scenario"),
+                      h("input", {
+                        className: "input",
+                        required: true,
+                        value: editForm.scenario,
+                        onChange: (e) => setEditForm({ ...editForm, scenario: e.target.value }),
+                      })
+                    ),
+                    h(
+                      "div",
+                      { className: "form-group", style: { marginBottom: "0.9rem" } },
+                      h("label", { className: "form-label" }, "Test Steps (one per line)"),
+                      h("textarea", {
+                        className: "textarea",
+                        required: true,
+                        value: editForm.stepsText,
+                        onChange: (e) => setEditForm({ ...editForm, stepsText: e.target.value }),
+                      })
+                    ),
+                    h(
+                      "div",
+                      { className: "form-group", style: { marginBottom: "1rem" } },
+                      h("label", { className: "form-label" }, "Expected Result"),
+                      h("textarea", {
+                        className: "textarea",
+                        style: { minHeight: 80 },
+                        required: true,
+                        value: editForm.expected_result,
+                        onChange: (e) => setEditForm({ ...editForm, expected_result: e.target.value }),
+                      })
+                    ),
+                    h(
+                      "div",
+                      { className: "form-actions", style: { justifyContent: "flex-end" } },
+                      h("button", { type: "button", className: "btn btn-secondary", onClick: () => setEditingCase(null) }, "Cancel"),
+                      h("button", { type: "submit", className: "btn btn-primary" }, "Save Changes")
+                    )
+                  )
+                )
+              )
+          );
+        }
+
+        ReactDOM.createRoot(document.getElementById("root")).render(h(App));
+      })();
+    </script>
+  </body>
+</html>
